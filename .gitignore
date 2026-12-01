@@ -1,0 +1,5 @@
+/routedoctor
+/dist/
+*.log
+*.pem
+ligolo-ng.yaml
