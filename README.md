@@ -1,154 +1,119 @@
 # RouteDoctor
 
-**Set up a pivot. See exactly where it breaks.**
+**One binary on each host. A working pivot, or a clear reason it failed.**
 
-RouteDoctor runs on both sides of a pivot: your attack machine and a host that can reach the destination network. It starts an installed [Ligolo-ng](https://github.com/nicocha30/ligolo-ng) or [Chisel](https://github.com/jpillora/chisel) binary, pairs the two hosts, and checks each stage from the listener to the destination. When a stage fails, it reports the failing layer instead of leaving you with an unexplained timeout.
+RouteDoctor is a Rust CLI that creates its own encrypted TCP pivot between an attack machine and a pivot host. The pivot connects back to the attack machine; RouteDoctor then opens a local SOCKS5 listener on the attack machine. Applications using that SOCKS endpoint reach TCP services through the pivot. The operator needs only the RouteDoctor binary on both hosts. Chisel and Ligolo-ng inspired the workflow; neither is installed, downloaded, or executed by RouteDoctor.
 
 > [!IMPORTANT]
-> **Project status: early prototype.** Build and unit tests pass. A two-host network test has not been completed yet. Test it in an authorized lab before relying on it during an engagement.
+> **Early prototype — 0.3.1.** Unit tests include a real TLS handshake and data exchange over in-memory streams. The earlier Go prototype paired with a Windows lab host; the Rust Linux-to-Windows runtime test is still pending. See [migration and validation notes](docs/RUST-MIGRATION.md).
 
-[Quick start](#quick-start) · [Diagnostics](#what-routedoctor-diagnoses) · [Requirements](#requirements-and-behavior) · [Current limits](#current-limits)
+## Installation
 
-## At a glance
+Build RouteDoctor from source. You need Git, Rust/Cargo (installed with [rustup](https://rustup.rs/)), and a C compiler on the build machine. The current builds were tested with Rust 1.99.1. Keep `Cargo.lock` when checking out or sharing the source.
 
-| Mode | What you get on the attack machine | Backend |
-| --- | --- | --- |
-| **Ligolo-ng** | A TUN interface and a route to one selected subnet | Ligolo-ng proxy + agent, with autobind |
-| **Chisel** | A local reverse SOCKS endpoint at `127.0.0.1:1080` by default | Chisel server + client |
+### 1. Clone the repository
 
-Both modes use the same RouteDoctor binary in `attack` and `pivot` roles. RouteDoctor does not implement its own tunnel protocol.
-
-```text
-                      control: TLS + one-time token
-  ATTACK MACHINE  ◀────────────────────────────────▶  PIVOT HOST
-  routedoctor attack                               routedoctor pivot
-  Ligolo proxy / Chisel server                     Ligolo agent / Chisel client
-          │                                                │
-          └──── TUN route or reverse SOCKS ────────────────┘──▶ destination
+```sh
+git clone https://github.com/imammbgn/RouteDoctor.git routedoctor
+cd routedoctor
 ```
+
+### 2. Build for Linux
+
+```sh
+sh scripts/build.sh linux
+./routedoctor --version
+```
+
+The script runs `cargo build --locked --release` and places the executable at `./routedoctor` and `dist/routedoctor-linux-amd64`. The Cargo output also remains at `target/release/routedoctor`.
+
+### 3. Build the Windows pivot executable from Linux
+
+Install MinGW-w64 so `x86_64-w64-mingw32-gcc` is available, then add the Windows Rust target and build:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+sh scripts/build.sh windows
+```
+
+Upload `dist/routedoctor.exe` to the Windows pivot. The same build is also saved as `dist/routedoctor-windows-amd64.exe`. No Rust toolchain is needed on the pivot host.
+
+To build both platforms together, run `sh scripts/build.sh all`.
 
 ## Quick start
 
-### 1. Build and copy RouteDoctor to both hosts
-
-From this repository:
+On the **attack machine**, use an IP or DNS name reachable from the pivot:
 
 ```sh
-go build -o routedoctor .
+./routedoctor attack --advertise 192.0.2.10 --probe 10.20.0.5:80
 ```
 
-Build separately for each host architecture if needed. RouteDoctor requires Go **1.26** to build and has no third-party Go dependencies. Install the chosen backend binary on both hosts; RouteDoctor does not download it.
+RouteDoctor prints a `routedoctor pivot --connect ... --token ... --fingerprint ...` command. Run that exact command on the **pivot host** with its copy of the binary. The pivot needs outbound TCP access to the attack machine on port **8787** by default. No separate backend port is needed.
 
-### 2. Start the attack-machine role
+For a Windows amd64 pivot, upload `dist/routedoctor.exe` from the Rust build. The attack terminal also prints a Windows command beginning with `.\routedoctor.exe pivot`. Supplying `--connect` selects the pivot role when `pivot` is omitted. Keep the advertised address and the pivot's `--connect` address identical; choose an address reachable from the pivot. After restarting the attack process, use its newly printed token and fingerprint. Deploy the same Rust build to both hosts; mixed Go/Rust sessions have not been integration-tested.
 
-Choose **one** backend. Replace the example IPs and port with addresses in your authorized lab.
-
-**Ligolo-ng — route a subnet through the pivot**
-
-```sh
-sudo ./routedoctor attack \
-  --backend ligolo \
-  --advertise 192.0.2.10 \
-  --subnet 10.20.0.0/24 \
-  --probe 10.20.0.5:80
-```
-
-`--advertise` is the attack-machine address reachable from the pivot. `--subnet` is the network behind the pivot. `--probe` is an authorized TCP service inside that subnet; it lets RouteDoctor verify more than just the route.
-
-**Chisel — open reverse SOCKS on the attack machine**
-
-```sh
-./routedoctor attack \
-  --backend chisel \
-  --advertise 192.0.2.10 \
-  --probe 10.20.0.5:80
-```
-
-Chisel mode does **not** create an OS route. Applications must use the SOCKS endpoint shown by RouteDoctor.
-
-### 3. Run the printed command on the pivot host
-
-The attack-machine terminal prints a `routedoctor pivot ...` command with the control address, one-time pairing token, and TLS certificate fingerprint. Copy that command to the pivot host. RouteDoctor then starts the backend there and reports the result on both terminals.
-
-The control listener uses port **8787** by default; the backend listener uses **11601**. Both must be reachable from the pivot. Chisel's SOCKS listener is local to the attack machine on **127.0.0.1:1080** by default.
-
-### 4. Read the result
-
-Illustrative Chisel output:
+Pivot mode never prints ASCII artwork. This applies to both `pivot ...` and the `--connect ...` shortcut. It prints concise status on stdout, with Windows CRLF line endings:
 
 ```text
-[pivot] paired: pivot-01 (linux/amd64), networks: eth0:10.20.0.10/24
-[chisel] server listening on port 11601; reverse SOCKS will use 127.0.0.1:1080
-[pivot] backend process started
-[pivot] direct destination probe: reachable
-[OK] reverse SOCKS listening at 127.0.0.1:1080
-[OK] 10.20.0.5:80: reachable through SOCKS
+[CONNECTING] attack=192.0.2.10:8787
+[CONNECTED] TLS verified; pairing accepted
+[READY] SOCKS5 port 1080 on attack machine; TCP exits through this pivot
 ```
 
-Press **Ctrl-C** on either host to stop RouteDoctor and its child backend process. RouteDoctor stores Ligolo-ng's generated configuration in a temporary directory and removes it when the process stops normally.
+Titles, help and normal status use blue; usage examples, warnings and runtime errors use yellow. The plague doctor artwork remains plain. The default `--color auto` enables colors on a compatible local terminal. To force colors for the welcome/help screen, run `./routedoctor --color always`. In WinRM, use `--color always` to request ANSI colors, or `--color never` for plain output. A set `NO_COLOR` environment variable disables colors even with `--color always`. Check the uploaded version with `.\routedoctor.exe --version`; it should report `RouteDoctor 0.3.1`. Actual WinRM rendering still requires a lab check.
 
-## What RouteDoctor diagnoses
+When paired, RouteDoctor prints a SOCKS5 address on the attack machine, `127.0.0.1:1080` by default. Point a SOCKS-aware application at it. For example:
 
-RouteDoctor checks the path in order. The reported result belongs to a specific layer:
+```sh
+curl --socks5-hostname 127.0.0.1:1080 http://10.20.0.5:80/
+```
 
-| Layer | Check | Example failure |
-| --- | --- | --- |
-| **Local prerequisites** | Backend binary, Ligolo TUN device and `CAP_NET_ADMIN`, existing route overlap | `TUN unavailable at /dev/net/tun` |
-| **Control connection** | TLS certificate pin and one-time token | Fingerprint mismatch or control port unreachable |
-| **Backend listener** | Ligolo/Chisel process starts and listens | Port already in use; backend exits during startup |
-| **Backend session** | Ligolo agent joins and autobind starts, or Chisel client connects | Certificate, authentication, or backend reachability failure |
-| **Traffic path** | Ligolo route selects the TUN, or Chisel SOCKS accepts a connection | Traffic takes another interface; reverse SOCKS absent |
-| **Destination** | TCP probe from pivot and through tunnel | Pivot cannot reach target, or only the tunneled path fails |
+`--probe` is optional. With it, RouteDoctor tests the destination directly from the pivot and through SOCKS from the attack machine. Without it, RouteDoctor confirms the tunnel setup but cannot claim the destination is reachable.
 
-For example, if Ligolo joins successfully but traffic still takes a VPN route, RouteDoctor reports the selected interface. It **does not replace an overlapping route automatically**: changing an existing route could break the operator's current connection.
+## How it works
 
-`--probe` is optional. Without it, RouteDoctor can check setup and local routing, but cannot claim that a destination is reachable end to end. In Ligolo mode, the probe must be an IP and port inside `--subnet` so a direct route cannot be mistaken for a working pivot.
+```text
+ATTACK MACHINE                                      PIVOT HOST
+RouteDoctor attack  ◀── pinned TLS + token ───────  RouteDoctor pivot
+127.0.0.1:1080 SOCKS5  ─── TCP stream request ───▶  destination TCP service
+```
 
-### Common failures
+The attack role creates an ephemeral TLS certificate and pairing token. The pivot pins the displayed certificate fingerprint and presents the token. Each SOCKS5 `CONNECT` opens a separate pivot-initiated TLS data connection, authenticated with the same token and a unique request ID. RouteDoctor relays bytes between the local application and the destination connection. The SOCKS listener binds only to loopback.
 
-| Message or symptom | First thing to inspect |
-| --- | --- |
-| `TUN unavailable` or `CAP_NET_ADMIN is missing` | TUN support and privileges on the **attack machine**, where the Ligolo proxy runs |
-| `route conflict` | The existing route and its interface; RouteDoctor will not replace it |
-| Ligolo agent joins but autobind does not start | The agent's session ID, reported MACs, and matching Ligolo versions |
-| Chisel client connects but reverse SOCKS is absent | Chisel server `--reverse`, SOCKS port availability, and backend logs |
-| Pivot direct probe fails | Reachability of the destination **from the pivot host** before debugging the tunnel |
-| Pivot direct probe succeeds, tunneled probe fails | Ligolo route/TUN selection or Chisel SOCKS forwarding |
+RouteDoctor reports which stage failed: control pairing, local SOCKS setup, pivot reachability to the destination, or the end-to-end SOCKS probe. Press **Ctrl-C** to close the listeners and connections.
 
-## Requirements and behavior
+## Scope and limits
 
-| Component | Requirement |
-| --- | --- |
-| RouteDoctor | Same binary on both hosts; build with Go 1.26 |
-| Ligolo-ng mode | Proxy and agent **0.8+**; Linux attack machine with `/dev/net/tun` and `CAP_NET_ADMIN` |
-| Chisel mode | Chisel installed on both hosts |
-| Network | Pivot can reach the attack-machine control and backend listener ports |
-| Test destination | An authorized TCP IP:port for an end-to-end probe |
+- Current transport supports **TCP through SOCKS5 CONNECT**. It does not create a TUN interface or an OS route yet. Applications must use the SOCKS endpoint.
+- One pivot host connects to each attack process. Multi-hop and UDP are not implemented.
+- `--probe` tests one TCP destination. A successful probe does not verify every service behind the pivot.
+- The Rust Linux-to-Windows network test is pending. The development sandbox prevents opening test sockets; an executable loopback test is provided for a host with normal socket permissions.
 
-For Ligolo-ng, RouteDoctor uses the backend's `-daemon`, `-config`, and autobind features. It checks for an existing route before starting and refuses to override an overlapping one. The pivot-side Ligolo agent does not need elevated privileges; the attack machine needs permission to create TUN and route state. See the [Ligolo-ng configuration documentation](https://docs.ligolo.ng/Config-File/).
+## Doctor identity
 
-For Chisel, RouteDoctor starts a reverse SOCKS listener, enables authentication, and pins the server fingerprint on the client. See [Chisel's reverse SOCKS documentation](https://github.com/jpillora/chisel#reverse-socks-with-an-authfile).
+The terminal banner depicts a plague doctor with a wide hat, mask lenses, and a long beak. RouteDoctor uses a 68-column × 34-row ASCII banner; the original 76-column artwork and smaller variants are also preserved. Set `ROUTEDOCTOR_NO_BANNER=1` to hide it in scripts.
 
-Backend paths can be set with `--proxy`, `--agent`, and `--chisel`. If `ligolo-proxy` in `PATH` is too old for autobind, RouteDoctor also checks `/usr/bin/ligolo-proxy`; it applies a version gate to the Ligolo agent.
-
-### Pairing and trust
-
-RouteDoctor generates a temporary TLS certificate for its control listener and prints its SHA-256 fingerprint. The pivot pins that fingerprint and presents a random pairing token. Chisel mode additionally authenticates the backend client and pins Chisel's server fingerprint. Keep the printed pivot command private: it contains the pairing token. RouteDoctor does not use Ligolo's `-ignore-cert` option.
-
-## Current limits
-
-- **One pivot per attack process.** Multi-hop setup is not implemented.
-- **Ligolo automatic route setup is Linux only** on the attack machine. Chisel does not install a system route.
-- Ligolo autobind uses the agent's default MAC-based session ID. That mapping is version-sensitive; if the agent joins without autobind, RouteDoctor reports it for investigation.
-- RouteDoctor verifies a **TCP** service when `--probe` is supplied. It does not validate every port or protocol in the subnet.
-- A full two-host integration test is still pending. Current validation covers build, unit tests, static checks, and CLI preflight behavior.
+The self-contained [`doctor-identity/`](doctor-identity/README.md) folder holds all four ASCII sizes, the original source image, its generation prompt, the converter, and Rust/Go renderers. See [`IMPLEMENTATION.md`](doctor-identity/IMPLEMENTATION.md) for instructions to reuse the identity in Rust, Go, Python, or Node.js tools.
 
 ## Development
 
 ```sh
-go test ./...
-go vet ./...
-go build -o routedoctor .
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
 ```
 
-The source has no vendored Ligolo-ng or Chisel code. The initial integration follows their upstream documentation; backend behavior should be retested when changing versions.
+The build uses Tokio, rustls, ring and rcgen, plus serialization and OS helper crates. Dependencies are compiled into the executable. The certificate pin verifier also verifies TLS handshake signatures; it does not accept arbitrary certificates.
+
+On a machine with normal loopback networking, run:
+
+```sh
+python3 scripts/lab-smoke.py --binary ./routedoctor
+```
+
+The earlier Go prototype is kept as a local reference and excluded from this repository. New work and release builds use Rust. See [`src/`](src/) and [`Cargo.toml`](Cargo.toml).
+
+Feature comparison and proposed development order are in [ROADMAP.md](ROADMAP.md).
+
+Maintainers: [publishing binary releases](docs/RELEASING.md).
