@@ -82,19 +82,6 @@ The attack role creates an ephemeral TLS certificate and pairing token. The pivo
 
 RouteDoctor reports which stage failed: control pairing, local SOCKS setup, pivot reachability to the destination, or the end-to-end SOCKS probe. Press **Ctrl-C** to close the listeners and connections.
 
-## Scope and limits
-
-- Current transport supports **TCP through SOCKS5 CONNECT**. It does not create a TUN interface or an OS route yet. Applications must use the SOCKS endpoint.
-- One pivot host connects to each attack process. Multi-hop and UDP are not implemented.
-- `--probe` tests one TCP destination. A successful probe does not verify every service behind the pivot.
-- The Rust Linux-to-Windows network test is pending. The development sandbox prevents opening test sockets; an executable loopback test is provided for a host with normal socket permissions.
-
-## Doctor identity
-
-The terminal banner depicts a plague doctor with a wide hat, mask lenses, and a long beak. RouteDoctor uses a 68-column × 34-row ASCII banner; the original 76-column artwork and smaller variants are also preserved. Set `ROUTEDOCTOR_NO_BANNER=1` to hide it in scripts.
-
-The self-contained [`doctor-identity/`](doctor-identity/README.md) folder holds all four ASCII sizes, the original source image, its generation prompt, the converter, and Rust/Go renderers. See [`IMPLEMENTATION.md`](doctor-identity/IMPLEMENTATION.md) for instructions to reuse the identity in Rust, Go, Python, or Node.js tools.
-
 ## Development
 
 ```sh
