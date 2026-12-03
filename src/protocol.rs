@@ -3,14 +3,37 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub type ControlWriter = std::sync::Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>;
+type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+pub type ControlWriter = std::sync::Arc<(
+    tokio::sync::Mutex<Option<Writer>>,
+    tokio::sync::mpsc::UnboundedSender<()>,
+)>;
+
+pub fn control_writer(
+    writer: impl AsyncWrite + Unpin + Send + 'static,
+) -> (ControlWriter, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let (failed, receiver) = tokio::sync::mpsc::unbounded_channel();
+    (
+        std::sync::Arc::new((tokio::sync::Mutex::new(Some(Box::new(writer))), failed)),
+        receiver,
+    )
+}
 
 pub async fn send(writer: &ControlWriter, message: &Message) -> Result<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        write_message(&mut *writer.lock().await, message).await
-    })
-    .await
-    .context("control write timed out")?
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut locked = tokio::time::timeout_at(deadline, writer.0.lock())
+        .await
+        .context("control write timed out")?;
+    let stream = locked.as_mut().context("control writer closed")?;
+    let result = tokio::time::timeout_at(deadline, write_message(stream, message))
+        .await
+        .context("control write timed out")
+        .and_then(|result| result);
+    if result.is_err() {
+        *locked = None;
+        let _ = writer.1.send(());
+    }
+    result
 }
 
 const MAX_CONTROL: usize = 65_536;
@@ -142,6 +165,56 @@ pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_partial_write_closes_writer_and_signals_session() {
+        let (stream, mut peer) = tokio::io::duplex(8);
+        let (writer, mut failed) = control_writer(stream);
+        let task = tokio::spawn({
+            let writer = writer.clone();
+            async move { send(&writer, &Message::new(&"x".repeat(100))).await }
+        });
+        let mut prefix = [0; 8];
+        peer.read_exact(&mut prefix).await.unwrap();
+        drop(peer);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(failed.recv().await, Some(()));
+        assert!(send(&writer, &Message::new("next")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_control_messages_are_complete() {
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let (writer, _) = control_writer(stream);
+        let first = Message::new("a");
+        let second = Message::new("b");
+        let (a, b) = tokio::join!(send(&writer, &first), send(&writer, &second));
+        a.unwrap();
+        b.unwrap();
+        let first = read_message(&mut peer).await.unwrap();
+        let second = read_message(&mut peer).await.unwrap();
+        assert_ne!(first.kind, second.kind);
+    }
+    #[tokio::test]
+    async fn timeout_after_partial_write_closes_writer() {
+        let (stream, _peer) = tokio::io::duplex(8);
+        let (writer, mut failed) = control_writer(stream);
+        assert!(send(&writer, &Message::new(&"x".repeat(100)))
+            .await
+            .is_err());
+        assert_eq!(failed.recv().await, Some(()));
+        assert!(send(&writer, &Message::new("next")).await.is_err());
+    }
+    #[tokio::test]
+    async fn timeout_waiting_for_lock_does_not_close_writer() {
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let (writer, mut failed) = control_writer(stream);
+        let guard = writer.0.lock().await;
+        assert!(send(&writer, &Message::new("first")).await.is_err());
+        drop(guard);
+        send(&writer, &Message::new("next")).await.unwrap();
+        assert_eq!(read_message(&mut peer).await.unwrap().kind, "next");
+        assert!(failed.try_recv().is_err());
+    }
     #[test]
     fn token_comparison() {
         assert!(secret_equal("abc", "abc"));

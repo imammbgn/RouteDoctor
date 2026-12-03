@@ -61,29 +61,34 @@ pub async fn run(o: &Options, output: Output) -> Result<()> {
     );
     output.status(false, "control", "waiting for pivot host...");
 
-    let (mut control, info) = loop {
-        let (socket, _) = listener.accept().await?;
-        let handshake = timeout(Duration::from_secs(15), async {
-            let mut stream = acceptor
-                .accept(socket)
-                .await
-                .context("control TLS handshake")?;
-            let hello = protocol::read_message(&mut stream).await?;
-            if hello.kind != "hello" || !protocol::secret_equal(&hello.token, &token) {
-                bail!("invalid pairing token or message");
+    let (mut control, info) = {
+        let mut handshakes = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (socket, _) = accepted?;
+                    if handshakes.len() >= 256 { drop(socket); continue; }
+                    let acceptor = acceptor.clone();
+                    let token = token.clone();
+                    handshakes.spawn(async move {
+                        timeout(Duration::from_secs(15), async {
+                            let mut stream = acceptor.accept(socket).await.context("control TLS handshake")?;
+                            let hello = protocol::read_message(&mut stream).await?;
+                            if hello.kind != "hello" || !protocol::secret_equal(&hello.token, &token) {
+                                bail!("invalid pairing token or message");
+                            }
+                            let info = hello.info.context("pivot information missing")?;
+                            Ok::<_, anyhow::Error>((stream, info))
+                        }).await
+                    });
+                }
+                finished = handshakes.join_next(), if !handshakes.is_empty() => {
+                    match finished {
+                        Some(Ok(Ok(Ok(paired)))) => break paired,
+                        _ => output.status(true, "REJECTED", "unpaired connection rejected or handshake timed out"),
+                    }
+                }
             }
-            let info = hello.info.context("pivot information missing")?;
-            Ok::<_, anyhow::Error>((stream, info))
-        })
-        .await;
-        match handshake {
-            Ok(Ok(paired)) => break paired,
-            // Bad/accidental connections do not consume the one intended pivot session.
-            _ => output.status(
-                true,
-                "REJECTED",
-                "unpaired connection rejected or handshake timed out",
-            ),
         }
     };
     output.status(
@@ -128,7 +133,7 @@ pub async fn run(o: &Options, output: Output) -> Result<()> {
 
     let entries: PendingMap = Arc::new(Mutex::new(HashMap::new()));
     let (mut read, write) = tokio::io::split(control);
-    let writer: ControlWriter = Arc::new(tokio::sync::Mutex::new(Box::new(write)));
+    let (writer, mut write_failed) = protocol::control_writer(write);
     let (messages, mut incoming) = mpsc::channel(64);
     let mut tasks = JoinSet::new();
     // A persistent reader avoids losing partial JSON when another select branch wins.
@@ -181,6 +186,7 @@ pub async fn run(o: &Options, output: Output) -> Result<()> {
     output.status(false, "control", "monitoring; press Ctrl-C to stop");
     loop {
         tokio::select! {
+            _ = write_failed.recv() => bail!("control write failed"),
             message = incoming.recv() => {
                 let message = message.context("pivot control reader stopped")?.context("pivot control connection closed")?;
                 if message.kind == "connect_error" {
