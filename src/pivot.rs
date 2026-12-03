@@ -116,7 +116,7 @@ pub async fn run(o: &Options, output: Output) -> Result<()> {
         ),
     );
     let (mut read, write) = tokio::io::split(control);
-    let writer: ControlWriter = Arc::new(tokio::sync::Mutex::new(Box::new(write)));
+    let (writer, mut write_failed) = protocol::control_writer(write);
     let (messages, mut incoming) = mpsc::channel(64);
     let mut tasks = JoinSet::new();
     tasks.spawn(async move {
@@ -131,6 +131,7 @@ pub async fn run(o: &Options, output: Output) -> Result<()> {
     let slots = Arc::new(Semaphore::new(256));
     loop {
         tokio::select! {
+            _ = write_failed.recv() => bail!("control write failed"),
             message = incoming.recv() => {
                 let message = match message {
                     Some(Ok(message)) => message,

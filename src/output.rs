@@ -57,9 +57,17 @@ fn paint(color: bool, accent: bool, text: &str) -> String {
 
 fn render(color: bool, warning: bool, label: &str, detail: &str) -> String {
     let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+    let mut safe = String::new();
+    for c in detail.chars() {
+        if c.is_control() {
+            safe.extend(c.escape_default());
+        } else {
+            safe.push(c);
+        }
+    }
     format!(
         "{}{eol}",
-        paint(color, warning, &format!("[{label}] {detail}"))
+        paint(color, warning, &format!("[{label}] {safe}"))
     )
 }
 
@@ -98,5 +106,12 @@ mod tests {
         assert!(render(true, false, "READY", "ready").starts_with("\x1b[34m"));
         assert!(render(true, true, "ERROR", "failed").starts_with("\x1b[33m"));
         assert!(!crate::doctor_brand::ART.contains('\x1b'));
+    }
+    #[test]
+    fn status_escapes_control_characters_without_changing_unicode() {
+        let line = render(false, false, "pivot", "host\x1b[2J\n[OK] palsu café");
+        assert!(line.contains("host\\u{1b}[2J\\n[OK] palsu café"));
+        assert_eq!(line.lines().count(), 1);
+        assert!(!line.contains('\x1b'));
     }
 }
